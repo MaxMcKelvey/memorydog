@@ -20,24 +20,73 @@ use std::{
 
 struct Job {
     path: PathBuf,
-    events: File,
-    source: Option<File>,
+    events: Watch,
+    source: Option<Watch>,
     provider: String,
     thread: String,
     label: String,
     executable: String,
 }
 
-fn events(dir: &Path) -> Result<File> {
-    let mut file = File::open(dir.join("cgroup.events"))?;
-    ensure!(populated(&mut file)?, "empty job");
-    Ok(file)
+struct Watch {
+    file: File,
+    dir: PathBuf,
+    retry: bool,
 }
+
+impl Watch {
+    fn open(dir: &Path) -> Result<Self> {
+        Ok(Self {
+            file: File::open(dir.join("cgroup.events"))?,
+            dir: dir.to_owned(),
+            retry: false,
+        })
+    }
+
+    fn fd(&self) -> RawFd {
+        // An unreadable descriptor can stay ready. Retry on the next budget tick.
+        if self.retry {
+            -1
+        } else {
+            self.file.as_raw_fd()
+        }
+    }
+
+    fn empty(&mut self, ready: bool, tick: bool) -> bool {
+        if !ready && !(tick && self.retry) {
+            return false;
+        }
+        match populated(&mut self.file) {
+            Ok(value) => {
+                self.retry = false;
+                !value
+            }
+            Err(err) => {
+                if matches!(self.dir.try_exists(), Ok(false)) {
+                    return true;
+                }
+                if !self.retry {
+                    eprintln!(
+                        "Cannot read {} events, retrying: {err:#}",
+                        self.dir.display()
+                    );
+                }
+                self.retry = true;
+                false
+            }
+        }
+    }
+}
+
 fn populated(file: &mut File) -> Result<bool> {
     file.rewind()?;
     let mut s = String::new();
     file.read_to_string(&mut s)?;
-    Ok(s.lines().any(|s| s == "populated 1"))
+    match s.lines().find_map(|line| line.strip_prefix("populated ")) {
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        _ => anyhow::bail!("invalid populated flag"),
+    }
 }
 fn set(dir: &Path, name: &str, value: impl ToString) -> Result<()> {
     fs::write(dir.join(name), value.to_string())?;
@@ -111,19 +160,20 @@ fn register(stream: &UnixStream, pool: &Path, parent: &Path) -> Result<Job> {
     );
     let cfg = config()?;
     ensure!(cfg.mode == "auto", "fixed mode");
-    let source_events = events(&source)?;
+    let mut source_events = Watch::open(&source)?;
+    ensure!(populated(&mut source_events.file)?, "empty source");
     let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let job = &id.trim()[24..];
     let path = pool.join(format!("t3guard-{provider}-{thread}-{job}.scope"));
     fs::create_dir(&path)?;
-    let setup = || -> Result<File> {
+    let setup = || -> Result<Watch> {
         set(&path, "memory.oom.group", 1)?;
         set(&path, "memory.swap.max", cfg.swap_mib * MIB)?;
-        let mut file = File::open(path.join("cgroup.events"))?;
+        let mut events = Watch::open(&path)?;
         ensure!(group(pid)? == source, "peer moved");
         set(&path, "cgroup.procs", pid)?;
-        ensure!(populated(&mut file)?, "peer exited");
-        Ok(file)
+        ensure!(!events.empty(true, false), "peer exited");
+        Ok(events)
     };
     let events = setup().inspect_err(|_| {
         let _ = fs::remove_dir(&path);
@@ -201,9 +251,9 @@ pub fn serve() -> Result<()> {
     loop {
         let mut fds = vec![pollfd(listener.as_raw_fd(), libc::POLLIN)];
         for job in &jobs {
-            fds.push(pollfd(job.events.as_raw_fd(), libc::POLLPRI));
+            fds.push(pollfd(job.events.fd(), libc::POLLPRI));
             fds.push(pollfd(
-                job.source.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                job.source.as_ref().map_or(-1, Watch::fd),
                 libc::POLLPRI,
             ));
         }
@@ -224,15 +274,15 @@ pub fn serve() -> Result<()> {
             }
             return Err(err.into());
         }
+        let tick = Instant::now() >= deadline;
         for i in (0..jobs.len()).rev() {
             let job = &mut jobs[i];
-            if fds[2 * i + 1].revents != 0 && !populated(&mut job.events).unwrap_or(false) {
+            if job.events.empty(fds[2 * i + 1].revents != 0, tick) {
                 finish(jobs.swap_remove(i));
-            } else if fds[2 * i + 2].revents != 0
-                && job
-                    .source
-                    .as_mut()
-                    .is_some_and(|s| !populated(s).unwrap_or(false))
+            } else if job
+                .source
+                .as_mut()
+                .is_some_and(|s| s.empty(fds[2 * i + 2].revents != 0, tick))
             {
                 job.source = None;
                 let _ = set(&job.path, "cgroup.kill", 1);
@@ -262,5 +312,32 @@ pub fn serve() -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_failure_keeps_watch_until_confirmed_empty() {
+        let dir = group(process::id()).unwrap();
+        let mut watch = Watch::open(&dir).unwrap();
+        // A directory descriptor returns an I/O error on read.
+        watch.file = File::open(&dir).unwrap();
+        assert!(!watch.empty(true, false));
+        assert_eq!(watch.fd(), -1);
+        watch.file = File::open(dir.join("cgroup.events")).unwrap();
+        assert!(!watch.empty(false, true));
+        assert!(watch.fd() >= 0);
+    }
+
+    #[test]
+    fn malformed_events_are_not_empty_groups() {
+        let mut file = File::open("/dev/null").unwrap();
+        assert!(
+            populated(&mut file).is_err(),
+            "missing populated flag treated as an empty group"
+        );
     }
 }

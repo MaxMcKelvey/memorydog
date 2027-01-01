@@ -92,17 +92,17 @@ fn set(dir: &Path, name: &str, value: impl ToString) -> Result<()> {
     fs::write(dir.join(name), value.to_string())?;
     Ok(())
 }
-fn update(pool: &Path) -> Result<Instant> {
+fn update(pool: &Path) -> Result<Option<Instant>> {
     let (target, pressure) = budget::sample(pool)?;
-    let target = match target {
-        Some(n) => n,
-        None => config()?.max_mib * MIB,
+    let Some(target) = target else {
+        // New commands use fixed scopes. Retain the last cap for existing jobs.
+        return Ok(None);
     };
     let now = budget::number(pool, "memory.max")?;
     if now.is_none_or(|n| n.abs_diff(target) >= (32 * MIB).min(target / 50)) {
         set(pool, "memory.max", target)?;
     }
-    Ok(Instant::now() + pressure.delay())
+    Ok(Some(Instant::now() + pressure.delay()))
 }
 pub fn request(provider: &str, id: &str, command: &str) -> Result<bool> {
     let mut stream = UnixStream::connect(base()?.join("dispatch.sock"))?;
@@ -248,6 +248,7 @@ pub fn serve() -> Result<()> {
     let listener = UnixListener::bind(&address)?;
     let mut jobs: Vec<Job> = Vec::new();
     let mut deadline = Instant::now();
+    let mut admitting = false;
     loop {
         let mut fds = vec![pollfd(listener.as_raw_fd(), libc::POLLIN)];
         for job in &jobs {
@@ -288,18 +289,18 @@ pub fn serve() -> Result<()> {
                 let _ = set(&job.path, "cgroup.kill", 1);
             }
         }
-        if (!jobs.is_empty() || fds[0].revents != 0) && Instant::now() >= deadline {
-            match update(&pool) {
-                Ok(next) => deadline = next,
-                Err(e) => {
-                    eprintln!("Budget update failed: {e:#}");
-                    deadline = Instant::now() + Duration::from_secs(1);
-                }
-            }
+        let incoming = fds[0].revents != 0;
+        if (incoming && (jobs.is_empty() || !admitting)) || tick {
+            let next = update(&pool).unwrap_or_else(|err| {
+                eprintln!("Budget update failed: {err:#}");
+                None
+            });
+            admitting = next.is_some();
+            deadline = next.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         }
         if fds[0].revents != 0 {
             let (mut stream, _) = listener.accept()?;
-            if budget::number(&pool, "memory.max")?.is_some() {
+            if admitting && budget::has_limit(&pool).unwrap_or(false) {
                 match register(&stream, &pool, parent) {
                     Ok(job) => {
                         jobs.push(job);
@@ -310,6 +311,8 @@ pub fn serve() -> Result<()> {
                         let _ = stream.write_all(b"fallback\n");
                     }
                 }
+            } else {
+                let _ = stream.write_all(b"fallback\n");
             }
         }
     }
@@ -338,6 +341,42 @@ mod tests {
         assert!(
             populated(&mut file).is_err(),
             "missing populated flag treated as an empty group"
+        );
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn unlimited_parent_does_not_turn_fixed_caps_into_one_shared_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "memorydog-{}",
+            fs::read_to_string("/proc/sys/kernel/random/uuid")
+                .unwrap()
+                .trim()
+        ));
+        let parent = base.join(AGENTS);
+        let pool = parent.join("jobs");
+        fs::create_dir_all(&pool).unwrap();
+        for name in ["memory.max", "memory.high", "memory.swap.max"] {
+            fs::write(parent.join(name), "max").unwrap();
+        }
+        fs::write(pool.join("memory.current"), "0").unwrap();
+        fs::write(
+            pool.join("memory.stat"),
+            "inactive_file 0\nfile_dirty 0\nfile_writeback 0\nslab_reclaimable 0\n",
+        )
+        .unwrap();
+        fs::write(pool.join("memory.max"), "max").unwrap();
+        let result = update(&pool);
+        let limit = budget::number(&pool, "memory.max").unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        assert!(result.unwrap().is_none());
+        assert_eq!(
+            limit, None,
+            "unbounded T3 requires per-command scope fallback"
         );
     }
 }

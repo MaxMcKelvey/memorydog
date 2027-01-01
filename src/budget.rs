@@ -51,6 +51,18 @@ impl Pressure {
     }
 }
 
+pub fn has_limit(pool: &Path) -> Result<bool> {
+    for dir in pool.ancestors().skip(1) {
+        if number(dir, "memory.max")?.is_some() {
+            return Ok(true);
+        }
+        if dir.ends_with(AGENTS) {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 pub fn sample(pool: &Path) -> Result<(Option<u64>, Pressure)> {
     let inside = match working_set(pool) {
         Err(err)
@@ -65,12 +77,18 @@ pub fn sample(pool: &Path) -> Result<(Option<u64>, Pressure)> {
     let mut pressure = Pressure::default();
     let mut bound = u64::MAX;
     for dir in pool.ancestors().skip(1) {
-        if let Some(limit) = number(dir, "memory.max")? {
-            let used = working_set(dir)?;
+        let max = number(dir, "memory.max")?;
+        let high = number(dir, "memory.high")?;
+        let used = if max.is_some() || high.is_some() {
+            working_set(dir)?
+        } else {
+            0
+        };
+        if let Some(high) = high {
+            pressure.record(used, high);
+        }
+        if let Some(limit) = max {
             pressure.record(used, limit);
-            if let Some(high) = number(dir, "memory.high")? {
-                pressure.record(used, high);
-            }
             let reserve = (limit / 20).min(512 * MIB);
             bound = bound.min(
                 limit
@@ -85,15 +103,15 @@ pub fn sample(pool: &Path) -> Result<(Option<u64>, Pressure)> {
             break;
         }
     }
-    if bound == u64::MAX {
-        return Ok((None, pressure));
-    }
     let info = fs::read_to_string("/proc/meminfo")?;
     let total = field(&info, "MemTotal:")? * 1024;
     let avail = field(&info, "MemAvailable:")? * 1024;
     let swap = field(&info, "SwapTotal:")?;
     pressure.record(total.saturating_sub(avail), total);
     pressure.record(swap.saturating_sub(field(&info, "SwapFree:")?), swap);
+    if bound == u64::MAX {
+        return Ok((None, pressure));
+    }
     bound = bound.min((avail + inside).saturating_sub(total / 20));
     let target = (bound / MIB).max(16) * MIB;
     pressure.record(inside, target);

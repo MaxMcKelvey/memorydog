@@ -91,7 +91,7 @@ pub fn attach(provider: &str, pid: u32, command: &str) -> Result<()> {
     let parent = source.parent().context("missing agent slice")?;
     let pool_name = format!("{}{POOL}", name(parent)?.trim_end_matches(".slice"));
     let pool = parent.join(&pool_name);
-    let auto = cfg.mode == "auto" && budget::sample(&pool)?.0.is_some();
+    let auto = cfg.mode == "auto" && budget::has_limit(&pool)?;
     let suffix = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
     let job = &suffix.trim()[24..];
     let key = format!("{provider}-{thread}-{job}");

@@ -44,21 +44,26 @@ pub fn resize(pool: &Path, target: u64) -> Result<()> {
     Ok(())
 }
 
+pub fn control_group(unit: &str, interface: &str) -> Result<PathBuf> {
+    let bus = Connection::new_session()?;
+    let mgr = manager(&bus);
+    let (object,): (dbus::Path<'static>,) = mgr.method_call(MANAGER, "GetUnit", (unit,))?;
+    let proxy = bus.with_proxy(BUS, object, TIMEOUT);
+    let path: String = proxy.get(interface, "ControlGroup")?;
+    let dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
+    ensure!(
+        name(&dir)? == unit && dir.ancestors().any(|d| d.ends_with(AGENTS)),
+        "unexpected control group"
+    );
+    Ok(dir)
+}
+
 pub fn balance(unit: &str) -> Result<()> {
     ensure!(
         unit.starts_with("app-t3code-agents-") && unit.ends_with(POOL),
         "unexpected pool"
     );
-    let bus = Connection::new_session()?;
-    let mgr = manager(&bus);
-    let (object,): (dbus::Path<'static>,) = mgr.method_call(MANAGER, "GetUnit", (unit,))?;
-    let proxy = bus.with_proxy(BUS, object, TIMEOUT);
-    let path: String = proxy.get("org.freedesktop.systemd1.Slice", "ControlGroup")?;
-    let dir = Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/'));
-    ensure!(
-        name(&dir)? == unit && dir.ancestors().any(|d| d.ends_with(AGENTS)),
-        "unexpected pool path"
-    );
+    let dir = control_group(unit, "org.freedesktop.systemd1.Slice")?;
     loop {
         let (limit, pressure) = match budget::sample(&dir) {
             Err(_) if !dir.exists() => return Ok(()),

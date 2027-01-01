@@ -1,7 +1,7 @@
 //! Keep the systemd service warm. Only cgroup setup and the kernel move precede the command.
 use crate::{
-    AGENTS, MIB, POOL, PROVIDERS, base, budget, config, group, notify, program, scope,
-    valid_thread, valid_tool,
+    MIB, POOL, PROVIDERS, base, budget, config, group, notify, program, scope, valid_thread,
+    valid_tool,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -15,9 +15,12 @@ use std::{
         },
     },
     path::{Path, PathBuf},
-    process, thread,
+    thread,
     time::{Duration, Instant},
 };
+
+// The kernel keeps this metadata exactly as long as the command cgroup.
+const SOURCE: &str = "user.memorydog.source";
 
 struct Job {
     path: PathBuf,
@@ -165,6 +168,12 @@ fn register(stream: &UnixStream, pool: &Path, parent: &Path) -> Result<Job> {
     let path = pool.join(format!("t3guard-{provider}-{thread}-{job}.scope"));
     fs::create_dir(&path)?;
     let setup = || -> Result<Watch> {
+        rustix::fs::setxattr(
+            &path,
+            SOURCE,
+            unit.as_bytes(),
+            rustix::fs::XattrFlags::empty(),
+        )?;
         set(&path, "memory.oom.group", 1)?;
         set(&path, "memory.swap.max", cfg.swap_mib * MIB)?;
         let mut events = Watch::open(&path)?;
@@ -220,21 +229,69 @@ fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
     }
 }
 
-pub fn serve() -> Result<()> {
-    let own = group(process::id())?;
+fn recover(path: &Path, parent: &Path) -> Result<Job> {
+    let key = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix("t3guard-")?.strip_suffix(".scope"))
+        .context("unexpected job directory")?;
+    let (provider, thread, label) = crate::job_key(key)?;
+    let mut events = Watch::open(path)?;
+    // poll only signals future changes. Check for an exit during downtime too.
+    events.retry = true;
+    // A crash between mkdir and setxattr leaves an empty job without metadata.
+    let source = if populated(&mut events.file)? {
+        recover_source(path, parent)?
+    } else {
+        None
+    };
+    Ok(Job {
+        path: path.into(),
+        events,
+        source,
+        provider: provider.into(),
+        thread: thread.into(),
+        label: label.into(),
+        executable: "shell".into(),
+    })
+}
+
+fn recover_source(path: &Path, parent: &Path) -> Result<Option<Watch>> {
+    let mut buf = [0; 256];
+    let len = rustix::fs::getxattr(path, SOURCE, &mut buf[..])?;
+    let unit = std::str::from_utf8(&buf[..len])?;
     ensure!(
-        own.ends_with("supervisor") && own.ancestors().any(|d| d.ends_with(AGENTS)),
-        "requires delegated T3 service"
+        unit.starts_with("t3code-") && unit.ends_with(".scope") && !unit.contains('/'),
+        "invalid source"
     );
-    let root = own.parent().unwrap();
+    let source = parent.join(unit);
+    match Watch::open(&source) {
+        Ok(mut watch) => {
+            watch.retry = true;
+            Ok(Some(watch))
+        }
+        Err(_) if !source.try_exists()? => {
+            set(path, "cgroup.kill", 1)?;
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn serve(unit: &str) -> Result<()> {
+    ensure!(
+        unit.starts_with("t3guard-jobs") && unit.ends_with(".service"),
+        "invalid job service"
+    );
+    let root = scope::control_group(unit, "org.freedesktop.systemd1.Service")?;
     let pool = root.parent().unwrap();
     ensure!(
         pool.file_name()
             .is_some_and(|n| n.to_string_lossy().ends_with(POOL)),
-        "dispatcher must run in the shared guard slice"
+        "jobs service must run in the shared guard slice"
     );
     let parent = pool.parent().unwrap();
-    set(root, "cgroup.subtree_control", "+memory")?;
+    set(&root, "cgroup.subtree_control", "+memory")?;
     let jobs_dir = root.join("jobs");
     fs::create_dir_all(&jobs_dir)?;
     set(&jobs_dir, "cgroup.subtree_control", "+memory")?;
@@ -250,7 +307,13 @@ pub fn serve() -> Result<()> {
         fs::remove_file(&address)?;
     }
     let listener = UnixListener::bind(&address)?;
-    let mut jobs: Vec<Job> = Vec::new();
+    let mut jobs = Vec::new();
+    for entry in fs::read_dir(&jobs_dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            jobs.push(recover(&entry.path(), parent)?);
+        }
+    }
     let mut deadline = Instant::now();
     let mut admitting = false;
     loop {
@@ -328,7 +391,7 @@ mod tests {
 
     #[test]
     fn read_failure_keeps_watch_until_confirmed_empty() {
-        let dir = group(process::id()).unwrap();
+        let dir = group(std::process::id()).unwrap();
         let mut watch = Watch::open(&dir).unwrap();
         // A directory descriptor returns an I/O error on read.
         watch.file = File::open(&dir).unwrap();
@@ -352,6 +415,7 @@ mod tests {
 #[cfg(test)]
 mod policy_tests {
     use super::*;
+    use crate::AGENTS;
 
     #[test]
     fn unlimited_parent_does_not_turn_fixed_caps_into_one_shared_limit() {

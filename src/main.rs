@@ -83,7 +83,7 @@ fn program(cmd: &str) -> &str {
         .unwrap_or("shell")
 }
 
-fn report(key: &str) -> Result<()> {
+fn job_key(key: &str) -> Result<(&str, &str, &str)> {
     let (provider, rest) = key.split_once('-').context("invalid job")?;
     let (thread, job) = rest.rsplit_once('-').context("invalid job")?;
     ensure!(
@@ -93,6 +93,11 @@ fn report(key: &str) -> Result<()> {
             && job.bytes().all(|b| b.is_ascii_hexdigit()),
         "invalid job"
     );
+    Ok((provider, thread, job))
+}
+
+fn report(key: &str) -> Result<()> {
+    let (provider, thread, job) = job_key(key)?;
     let unit = format!("t3guard-{key}.scope");
     let output = Command::new("systemctl")
         .args([
@@ -184,10 +189,10 @@ fn main() {
 fn run() -> Result<()> {
     let mut args = env::args().skip(1);
     let mode = args.next().context("missing operation")?;
-    if mode == "dispatch" {
-        return dispatch::serve();
-    }
     let arg = args.next().context("missing argument")?;
+    if mode == "dispatch" {
+        return dispatch::serve(&arg);
+    }
     if mode == "balance" {
         return scope::balance(&arg);
     }

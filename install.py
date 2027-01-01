@@ -14,6 +14,7 @@ HOME = Path.home()
 BASE = HOME / ".config/t3-memory-guard"
 UNIT = HOME / ".config/systemd/user/t3guard-report@.service"
 DISPATCH_UNIT = UNIT.with_name("t3guard-dispatch.service")
+JOBS_UNIT = UNIT.with_name("t3guard-jobs.service")
 AUTO_UNIT = UNIT.with_name("t3guard-auto@.service")
 ROOT = Path(__file__).resolve().parent
 SCRIPT = ROOT / "bin/t3-memory-guard"
@@ -124,22 +125,34 @@ def setup():
     if not cfg.exists():
         write(cfg, as_json({"mode": "auto", "high_mib": 6144, "max_mib": 6144, "swap_mib": 0,
                             "t3_home": os.getenv("T3CODE_HOME", str(HOME / ".t3"))}))
-    for path in (UNIT, AUTO_UNIT, DISPATCH_UNIT):
+    for path in (UNIT, AUTO_UNIT, DISPATCH_UNIT, JOBS_UNIT):
         if path.exists() and not path.read_text().startswith(MARK):
             raise ValueError(f"unmanaged service at {path}")
     executable = str(SCRIPT).replace("%", "%%").replace('"', '\\"')
     parent = agent_slice()
     if parent:
-        write(DISPATCH_UNIT, f"""{MARK}
+        write(JOBS_UNIT, f"""{MARK}
 [Unit]
-Description=Prepare T3 command memory groups
+Description=Hold the delegated T3 command groups
 
 [Service]
-ExecStart="{executable}" dispatch
+ExecStart=/usr/bin/sleep infinity
+ExitType=cgroup
 Slice={parent.removesuffix(".slice")}-t3guard.slice
 OOMPolicy=continue
 Delegate=memory
-DelegateSubgroup=supervisor
+DelegateSubgroup=anchor
+Restart=always
+RestartSec=2
+""")
+        write(DISPATCH_UNIT, f"""{MARK}
+[Unit]
+Description=Prepare T3 command memory groups
+Wants={JOBS_UNIT.name}
+After={JOBS_UNIT.name}
+
+[Service]
+ExecStart="{executable}" dispatch {JOBS_UNIT.name}
 UMask=0077
 Restart=on-failure
 RestartSec=2
@@ -169,7 +182,11 @@ TimeoutStartSec=40
 """)
     subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)
     if parent:
+        active = subprocess.run(["systemctl", "--user", "is-active", "--quiet", DISPATCH_UNIT.name])
         subprocess.run(["systemctl", "--user", "enable", "--now", DISPATCH_UNIT.name], check=True)
+        if active.returncode == 0:
+            print("After guarded jobs finish, run systemctl --user restart t3guard-dispatch.service "
+                  "from an ordinary terminal to load the new binary.")
 
 
 def main():
@@ -196,7 +213,9 @@ def main():
         if DISPATCH_UNIT.exists() and DISPATCH_UNIT.read_text().startswith(MARK):
             subprocess.run(["systemctl", "--user", "disable", "--now", DISPATCH_UNIT.name], check=True)
             (BASE / "dispatch.sock").unlink(missing_ok=True)
-        for path in (UNIT, AUTO_UNIT, DISPATCH_UNIT):
+        if JOBS_UNIT.exists() and JOBS_UNIT.read_text().startswith(MARK):
+            subprocess.run(["systemctl", "--user", "stop", JOBS_UNIT.name], check=True)
+        for path in (UNIT, AUTO_UNIT, DISPATCH_UNIT, JOBS_UNIT):
             if path.exists() and path.read_text().startswith(MARK):
                 path.unlink()
         subprocess.run(["systemctl", "--user", "daemon-reload"], check=True)

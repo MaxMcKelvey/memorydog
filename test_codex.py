@@ -171,6 +171,12 @@ wait"""
                 execute("systemctl", "--user", "daemon-reload")
                 settings = execute("systemctl", "--user", "show", reporter, "-p", "Environment")
                 assert f"HOME={home}" in settings, settings
+            else:
+                survivor = subprocess.Popen(shell + ["command cat /proc/self/cgroup; read -r answer; echo $answer"],
+                                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+                assert "/jobs/t3guard-codex-" in survivor.stdout.readline()
+                execute("systemctl", "--user", "restart", os.environ["TEST_WARM"])
+                assert proc.poll() is None and survivor.poll() is None
             pipe = home / "receipt"
             os.mkfifo(pipe)
             with open(pipe, "r+b", buffering=0) as receipt:
@@ -186,6 +192,11 @@ wait"""
                     raise
                 assert select.select([receipt], [], [], 15)[0], "missing OOM notification"
                 notice = json.loads(receipt.readline())
+            assert "-t3guard.slice/" not in notice["group"], "reporter inside workload budget"
+            if warm:
+                assert survivor.communicate("alive\n", timeout=5)[0].strip() == "alive"
+                assert survivor.returncode == 0
+                print("PASS independent command survives dispatcher restart, OOM and large reporter")
             args = notice["args"]
             assert args == ["thread", "send", "--base-dir", str(home / ".t3"),
                             os.environ["T3CODE_THREAD_ID"], "-"], args
@@ -199,6 +210,8 @@ wait"""
             assert execute(*shell, "echo alive").strip() == "alive"
             print("PASS originating process can run another command")
         finally:
+            if warm:
+                survivor.communicate(timeout=5)
             if not warm:
                 (override / "test.conf").unlink(missing_ok=True)
                 override.rmdir()
@@ -219,9 +232,11 @@ def test(mode, warm=False):
         (runtime / "service-state.json").write_text('{"activeVersion":"test"}')
         cli.write_text("""#!/usr/bin/python3
 from pathlib import Path
-import sys, json
+import sys, json, os
+if os.getenv("TEST_LARGE_REPORT"):
+    load = bytearray(170 * 1024**2)
 with (Path.home() / 'receipt').open('w') as f:
-    print(json.dumps(dict(args=sys.argv[1:], message=sys.stdin.read())), file=f)
+    print(json.dumps(dict(args=sys.argv[1:], message=sys.stdin.read(), group=Path("/proc/self/cgroup").read_text())), file=f)
 """)
         cli.chmod(0o700)
         source = "t3code-codex-test-" + uuid.uuid4().hex[:8] + ".scope"
@@ -242,21 +257,24 @@ with (Path.home() / 'receipt').open('w') as f:
         assert profile.read_text().count("enter codex") == 1
         assert len(json.loads(hooks.read_text())["hooks"]["PreToolUse"]) == 2
         service = "guard-check-" + uuid.uuid4().hex[:10] + ".service"
-        if warm:
-            env["TEST_WARM"] = "1"
-            execute("systemd-run", "--user", "--quiet", "--unit=" + service,
-                    "--slice=" + parent[:-6] + "-t3guard.slice",
-                    "-p", "OOMPolicy=continue", "-p", "Delegate=memory", "-p", "DelegateSubgroup=supervisor",
-                    "--setenv=HOME=" + tmp, GUARD, "dispatch")
-            time.sleep(0.25)
-            assert (cfg / "dispatch.sock").is_socket()
+        jobs_unit = "t3guard-jobs-" + uuid.uuid4().hex[:10] + ".service"
         try:
+            if warm:
+                env["TEST_WARM"] = service
+                execute("systemd-run", "--user", "--quiet", "--unit=" + jobs_unit,
+                        "--slice=" + parent[:-6] + "-t3guard.slice",
+                        "-p", "OOMPolicy=continue", "-p", "Delegate=memory", "-p", "DelegateSubgroup=anchor",
+                        "-p", "ExitType=cgroup", "/usr/bin/sleep", "infinity")
+                execute("systemd-run", "--user", "--quiet", "--unit=" + service,
+                        "--setenv=HOME=" + tmp, "--setenv=TEST_LARGE_REPORT=1", GUARD, "dispatch", jobs_unit)
+                time.sleep(0.25)
+                assert (cfg / "dispatch.sock").is_socket()
             subprocess.run(["systemd-run", "--user", "--quiet", "--scope", "--unit", source,
                             "--slice=" + parent, sys.executable, __file__, "child"],
                            env=env, check=True, timeout=55)
         finally:
             if warm:
-                execute("systemctl", "--user", "stop", service)
+                execute("systemctl", "--user", "stop", service, jobs_unit)
             if mode == "auto":
                 execute("systemctl", "--user", "revert", parent, parent[:-6] + "-t3guard.slice")
         install.edit_zsh("codex", False)

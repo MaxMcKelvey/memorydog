@@ -5,8 +5,8 @@ Memorydog protects local T3 Code agents from runaway Linux shell commands.
 The Rust service sleeps until a protected command arrives. The Codex zsh
 integration sends a local socket request and waits for the kernel to place the
 shell in a memory group. The workload then runs independently of the monitor.
-Linux can schedule them on separate cores. The service and fallback scopes share the same Linux memory ceiling.
-The monitor runs in a separate subgroup from command trees.
+Linux can schedule them on separate cores. Socket and fallback commands share
+one Linux memory ceiling. The monitor and reporter run outside that ceiling.
 
 Auto mode shares one pool among commands in the same T3 slice. A kernel
 out-of-memory kill stops the selected command and its descendants. The agent
@@ -21,11 +21,17 @@ The installer needs Python 3, Cargo with Rust 2024 edition support, and a C
 compiler for the bundled D-Bus library. It builds the locked release binary
 at `bin/t3-memory-guard`. The runtime uses Rust. Keep this directory in place.
 
-Installation inside T3 enables `t3guard-dispatch.service` in the current agent
-slice. It starts at user login. Fixed mode, other slices, and missing socket
-support use a slower per-command systemd scope. If you rebuild the binary,
-restart the service from an ordinary terminal after all guarded tasks finish.
-Stopping the service can terminate its workloads.
+Installation inside T3 enables `t3guard-dispatch.service` at user login.
+A separate `t3guard-jobs.service` keeps a delegated cgroup in the current
+agent slice using a single sleeping process. Restarting the dispatcher
+preserves running commands. It recovers the source scope from a cgroup
+extended attribute and uses the job ID for recovered notifications.
+Fixed mode, other slices, and missing socket or extended attribute support
+use a slower per-command systemd scope.
+
+After upgrading, run `systemctl --user restart t3guard-dispatch.service`
+from an ordinary terminal after all guarded tasks finish. Older dispatchers
+and the jobs service can terminate their workloads when stopped.
 
 Run the command for each provider you want to enable.
 
@@ -117,7 +123,7 @@ if [[ $group != / ]]; then cat "$group/memory.max"; fi
 ```
 
 In auto mode the command scope shows `max`, `0`, and `1` by default. The
-last line shows the shared byte limit in `jobs` or the fallback slice.
+last line shows the shared byte limit in the guard slice.
 In fixed mode the command scope shows `6442450944`, `0`, and `1` by default.
 
 Run `/usr/bin/python3 -B test_codex.py` after installation to test both modes.

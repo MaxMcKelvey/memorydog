@@ -5,6 +5,8 @@ import gc
 import time
 import os
 from pathlib import Path
+import resource
+import socket
 import select
 import shutil
 import subprocess
@@ -57,6 +59,22 @@ def test_mixed_pool(shell, parent):
             child.communicate("done\n", timeout=5)
             assert child.returncode == 0
     print("PASS simultaneous socket and fallback jobs share one kernel ceiling", flush=True)
+
+
+def test_descriptor_exhaustion():
+    service = os.environ["TEST_WARM"]
+    pid = int(execute("systemctl", "--user", "show", service, "-p", "MainPID", "--value"))
+    limit = resource.prlimit(pid, resource.RLIMIT_NOFILE)
+    # A zero soft limit also stops poll(2). Leave room for the listener poll.
+    resource.prlimit(pid, resource.RLIMIT_NOFILE, (3, limit[1]))
+    try:
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.connect(str(Path.home() / ".config/t3-memory-guard/dispatch.sock"))
+            time.sleep(0.2)
+    finally:
+        resource.prlimit(pid, resource.RLIMIT_NOFILE, limit)
+    assert int(execute("systemctl", "--user", "show", service, "-p", "MainPID", "--value")) == pid
+    print("PASS dispatcher survives accept failure", flush=True)
 
 
 def test_live_budget(shell, parent):
@@ -117,6 +135,7 @@ def test_child():
         parent = os.environ["TEST_PARENT"]
         execute("systemctl", "--user", "set-property", "--runtime", parent, "MemoryMax=256M")
         if os.getenv("TEST_WARM"):
+            test_descriptor_exhaustion()
             test_mixed_pool(shell, parent)
         test_live_budget(shell, parent)
     direct = execute(*shell, 'cat /proc/self/cgroup', env={k: v for k, v in os.environ.items()
@@ -177,6 +196,10 @@ wait"""
                 assert "/jobs/t3guard-codex-" in survivor.stdout.readline()
                 execute("systemctl", "--user", "restart", os.environ["TEST_WARM"])
                 assert proc.poll() is None and survivor.poll() is None
+                dispatcher = int(execute("systemctl", "--user", "show", os.environ["TEST_WARM"],
+                                         "-p", "MainPID", "--value"))
+                limits = resource.prlimit(dispatcher, resource.RLIMIT_NPROC)
+                resource.prlimit(dispatcher, resource.RLIMIT_NPROC, (0, limits[1]))
             pipe = home / "receipt"
             os.mkfifo(pipe)
             with open(pipe, "r+b", buffering=0) as receipt:
@@ -190,6 +213,11 @@ wait"""
                     else:
                         execute("systemctl", "--user", "stop", unit)
                     raise
+                if warm:
+                    # Force thread creation to fail while the OOM arrives.
+                    time.sleep(0.3)
+                    assert directory.exists(), "lost the pending OOM report"
+                    resource.prlimit(dispatcher, resource.RLIMIT_NPROC, limits)
                 assert select.select([receipt], [], [], 15)[0], "missing OOM notification"
                 notice = json.loads(receipt.readline())
             assert "-t3guard.slice/" not in notice["group"], "reporter inside workload budget"

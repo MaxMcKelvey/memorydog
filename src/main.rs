@@ -132,12 +132,7 @@ fn report(key: &str) -> Result<()> {
                 / MIB
         )
     };
-    let peak = info
-        .get("MemoryPeak")
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|n| (MIB..(1 << 63)).contains(n))
-        .map(|n| format!(" Peak {} MiB.", n / MIB))
-        .unwrap_or_default();
+    let peak = peak_detail(info.get("MemoryPeak").and_then(|s| s.parse().ok()));
     let message = format!(
         "[Memory guard] Linux stopped the {provider} {name} command tree ({label}) after an out-of-memory event. {detail}{peak} Reduce concurrency or split the workload before retrying."
     );
@@ -146,6 +141,13 @@ fn report(key: &str) -> Result<()> {
         .args(["--user", "reset-failed", &unit])
         .status();
     Ok(())
+}
+
+fn peak_detail(bytes: Option<u64>) -> String {
+    bytes
+        .filter(|n| (MIB..(1 << 63)).contains(n))
+        .map(|n| format!(" Peak {} MiB.", n / MIB))
+        .unwrap_or_default()
 }
 
 fn notify(thread: &str, message: &str) -> Result<()> {

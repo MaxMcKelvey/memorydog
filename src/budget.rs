@@ -1,6 +1,6 @@
 use crate::{AGENTS, MIB};
 use anyhow::{Context, Result};
-use std::{fs, io, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
 fn field(text: &str, name: &str) -> Result<u64> {
     text.lines()
@@ -64,16 +64,7 @@ pub fn has_limit(pool: &Path) -> Result<bool> {
 }
 
 pub fn sample(pool: &Path) -> Result<(Option<u64>, Pressure)> {
-    let inside = match working_set(pool) {
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
-        {
-            0
-        }
-        other => other?,
-    };
+    let inside = working_set(pool)?;
     let mut pressure = Pressure::default();
     let mut bound = u64::MAX;
     for dir in pool.ancestors().skip(1) {

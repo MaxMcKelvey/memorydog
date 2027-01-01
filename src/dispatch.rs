@@ -196,30 +196,37 @@ fn register(stream: &UnixStream, pool: &Path, parent: &Path) -> Result<Job> {
     })
 }
 
-fn finish(job: Job) {
-    let killed = fs::read_to_string(job.path.join("memory.events")).is_ok_and(|s| {
-        s.lines()
-            .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
-    });
-    let peak = budget::number(&job.path, "memory.peak")
-        .ok()
-        .flatten()
-        .unwrap_or_default()
-        / MIB;
+fn oom_killed(events: &str) -> Result<bool> {
+    let count = events
+        .lines()
+        .find_map(|l| l.strip_prefix("oom_kill "))
+        .context("missing oom_kill counter")?
+        .parse::<u64>()?;
+    Ok(count > 0)
+}
+
+fn finish(job: &Job) -> Result<()> {
+    let events = match fs::read_to_string(job.path.join("memory.events")) {
+        Err(_) if !job.path.try_exists()? => return Ok(()),
+        result => result?,
+    };
+    if oom_killed(&events)? {
+        let peak = crate::peak_detail(budget::number(&job.path, "memory.peak").ok().flatten());
+        let msg = format!(
+            "[Memory guard] Linux stopped the {} {} command tree ({}) after an out-of-memory event. This command shared T3's dynamic memory budget.{peak} Reduce concurrency or split the workload before retrying.",
+            job.provider, job.executable, job.label
+        );
+        let thread = job.thread.clone();
+        thread::Builder::new().spawn(move || {
+            if let Err(e) = notify(&thread, &msg) {
+                eprintln!("Notification failed: {e:#}")
+            }
+        })?;
+    }
     if let Err(e) = fs::remove_dir(&job.path) {
         eprintln!("Cannot remove finished cgroup: {e}");
     }
-    if killed {
-        let msg = format!(
-            "[Memory guard] Linux stopped the {} {} command tree ({}) after an out-of-memory event. This command shared T3's dynamic memory budget. Peak {peak} MiB. Reduce concurrency or split the workload before retrying.",
-            job.provider, job.executable, job.label
-        );
-        thread::spawn(move || {
-            if let Err(e) = notify(&job.thread, &msg) {
-                eprintln!("Notification failed: {e:#}")
-            }
-        });
-    }
+    Ok(())
 }
 fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
     libc::pollfd {
@@ -346,14 +353,30 @@ pub fn serve(unit: &str) -> Result<()> {
         for i in (0..jobs.len()).rev() {
             let job = &mut jobs[i];
             if job.events.empty(fds[2 * i + 1].revents != 0, tick) {
-                finish(jobs.swap_remove(i));
+                job.source = None;
+                match finish(job) {
+                    Ok(()) => {
+                        jobs.swap_remove(i);
+                    }
+                    Err(err) => {
+                        eprintln!("Cannot finish command, retrying: {err:#}");
+                        job.events.retry = true;
+                    }
+                }
             } else if job
                 .source
                 .as_mut()
                 .is_some_and(|s| s.empty(fds[2 * i + 2].revents != 0, tick))
             {
-                job.source = None;
-                let _ = set(&job.path, "cgroup.kill", 1);
+                match set(&job.path, "cgroup.kill", 1) {
+                    Ok(()) => job.source = None,
+                    Err(err) => {
+                        eprintln!("Cannot stop orphaned command, retrying: {err:#}");
+                        if let Some(source) = &mut job.source {
+                            source.retry = true;
+                        }
+                    }
+                }
             }
         }
         let incoming = fds[0].revents != 0;
@@ -366,7 +389,15 @@ pub fn serve(unit: &str) -> Result<()> {
             deadline = next.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         }
         if fds[0].revents != 0 {
-            let (mut stream, _) = listener.accept()?;
+            let (mut stream, _) = match listener.accept() {
+                Ok(connection) => connection,
+                Err(err) => {
+                    // An exhausted file table leaves the listener continuously ready.
+                    eprintln!("Cannot accept dispatch request, retrying: {err}");
+                    thread::sleep(Duration::from_millis(100));
+                    continue;
+                }
+            };
             if admitting && budget::has_limit(pool).unwrap_or(false) {
                 match register(&stream, &jobs_dir, parent) {
                     Ok(job) => {
@@ -400,6 +431,15 @@ mod tests {
         watch.file = File::open(dir.join("cgroup.events")).unwrap();
         assert!(!watch.empty(false, true));
         assert!(watch.fd() >= 0);
+    }
+
+    #[test]
+    fn require_confirmed_oom_counter() {
+        assert!(oom_killed("oom 1\n").is_err());
+        assert!(oom_killed("oom_kill unknown\n").is_err());
+        assert!(!oom_killed("oom_kill 0\n").unwrap());
+        assert!(oom_killed("oom 2\noom_kill 1\n").unwrap());
+        assert!(crate::peak_detail(None).is_empty());
     }
 
     #[test]

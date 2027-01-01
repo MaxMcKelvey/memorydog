@@ -1,0 +1,266 @@
+//! Keep the systemd service warm. Only cgroup setup and the kernel move precede the command.
+use crate::{
+    AGENTS, MIB, PROVIDERS, base, budget, config, group, notify, program, valid_thread, valid_tool,
+};
+use anyhow::{Context, Result, ensure};
+use std::{
+    fs::{self, File},
+    io::{BufRead, BufReader, Read, Seek, Write},
+    os::{
+        fd::{AsRawFd, RawFd},
+        unix::{
+            fs::FileTypeExt,
+            net::{UnixListener, UnixStream},
+        },
+    },
+    path::{Path, PathBuf},
+    process, thread,
+    time::{Duration, Instant},
+};
+
+struct Job {
+    path: PathBuf,
+    events: File,
+    source: Option<File>,
+    provider: String,
+    thread: String,
+    label: String,
+    executable: String,
+}
+
+fn events(dir: &Path) -> Result<File> {
+    let mut file = File::open(dir.join("cgroup.events"))?;
+    ensure!(populated(&mut file)?, "empty job");
+    Ok(file)
+}
+fn populated(file: &mut File) -> Result<bool> {
+    file.rewind()?;
+    let mut s = String::new();
+    file.read_to_string(&mut s)?;
+    Ok(s.lines().any(|s| s == "populated 1"))
+}
+fn set(dir: &Path, name: &str, value: impl ToString) -> Result<()> {
+    fs::write(dir.join(name), value.to_string())?;
+    Ok(())
+}
+fn update(pool: &Path) -> Result<Instant> {
+    let (target, pressure) = budget::sample(pool)?;
+    let target = match target {
+        Some(n) => n,
+        None => config()?.max_mib * MIB,
+    };
+    let now = budget::number(pool, "memory.max")?;
+    if now.is_none_or(|n| n.abs_diff(target) >= (32 * MIB).min(target / 50)) {
+        set(pool, "memory.max", target)?;
+    }
+    Ok(Instant::now() + pressure.delay())
+}
+pub fn request(provider: &str, id: &str, command: &str) -> Result<bool> {
+    let mut stream = UnixStream::connect(base()?.join("dispatch.sock"))?;
+    stream.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let tool = std::env::var("CODEX_TOOL_CALL_ID")
+        .ok()
+        .filter(|text| valid_tool(text))
+        .unwrap_or_else(|| "-".into());
+    writeln!(stream, "{provider} {id} {tool} {}", program(command))?;
+    let mut answer = String::new();
+    BufReader::new(stream).read_line(&mut answer)?;
+    Ok(answer == "ok\n")
+}
+
+fn peer(stream: &UnixStream) -> Result<u32> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: cred is a writable ucred and len is its exact size.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast(),
+            &mut len,
+        )
+    };
+    ensure!(rc == 0 && cred.pid > 1, "missing peer credentials");
+    Ok(cred.pid as u32)
+}
+fn register(stream: &UnixStream, pool: &Path, parent: &Path) -> Result<Job> {
+    stream.set_read_timeout(Some(Duration::from_millis(100)))?;
+    let pid = peer(stream)?;
+    let source = group(pid)?;
+    ensure!(source.parent() == Some(parent), "other T3 slice");
+    let mut input = String::new();
+    BufReader::new(stream.take(256)).read_line(&mut input)?;
+    let mut fields = input.split_ascii_whitespace();
+    let provider = fields.next().context("missing provider")?;
+    let thread = fields.next().context("missing thread")?;
+    let label = fields.next().unwrap_or("");
+    let executable = program(fields.next().unwrap_or(""));
+    ensure!(
+        PROVIDERS.contains(&provider) && valid_thread(thread),
+        "bad request"
+    );
+    let unit = source.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    ensure!(
+        unit.starts_with("t3code-") && unit.ends_with(".scope"),
+        "not a T3 scope"
+    );
+    let cfg = config()?;
+    ensure!(cfg.mode == "auto", "fixed mode");
+    let source_events = events(&source)?;
+    let id = fs::read_to_string("/proc/sys/kernel/random/uuid")?;
+    let job = &id.trim()[24..];
+    let path = pool.join(format!("t3guard-{provider}-{thread}-{job}.scope"));
+    fs::create_dir(&path)?;
+    let setup = || -> Result<File> {
+        set(&path, "memory.oom.group", 1)?;
+        set(&path, "memory.swap.max", cfg.swap_mib * MIB)?;
+        let mut file = File::open(path.join("cgroup.events"))?;
+        ensure!(group(pid)? == source, "peer moved");
+        set(&path, "cgroup.procs", pid)?;
+        ensure!(populated(&mut file)?, "peer exited");
+        Ok(file)
+    };
+    let events = setup().inspect_err(|_| {
+        let _ = fs::remove_dir(&path);
+    })?;
+    Ok(Job {
+        path,
+        events,
+        source: Some(source_events),
+        provider: provider.into(),
+        thread: thread.into(),
+        label: if valid_tool(label) { label } else { job }.into(),
+        executable: executable.into(),
+    })
+}
+
+fn finish(job: Job) {
+    let killed = fs::read_to_string(job.path.join("memory.events")).is_ok_and(|s| {
+        s.lines()
+            .any(|l| l.strip_prefix("oom_kill ").is_some_and(|n| n != "0"))
+    });
+    let peak = budget::number(&job.path, "memory.peak")
+        .ok()
+        .flatten()
+        .unwrap_or_default()
+        / MIB;
+    if let Err(e) = fs::remove_dir(&job.path) {
+        eprintln!("Cannot remove finished cgroup: {e}");
+    }
+    if killed {
+        let msg = format!(
+            "[Memory guard] Linux stopped the {} {} command tree ({}) after an out-of-memory event. This command shared T3's dynamic memory budget. Peak {peak} MiB. Reduce concurrency or split the workload before retrying.",
+            job.provider, job.executable, job.label
+        );
+        thread::spawn(move || {
+            if let Err(e) = notify(&job.thread, &msg) {
+                eprintln!("Notification failed: {e:#}")
+            }
+        });
+    }
+}
+fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
+    libc::pollfd {
+        fd,
+        events,
+        revents: 0,
+    }
+}
+
+pub fn serve() -> Result<()> {
+    let own = group(process::id())?;
+    ensure!(
+        own.ends_with("supervisor") && own.ancestors().any(|d| d.ends_with(AGENTS)),
+        "requires delegated T3 service"
+    );
+    let root = own.parent().unwrap();
+    let parent = root.parent().unwrap();
+    set(root, "cgroup.subtree_control", "+memory")?;
+    let pool = root.join("jobs");
+    fs::create_dir_all(&pool)?;
+    set(&pool, "cgroup.subtree_control", "+memory")?;
+    let address = base()?.join("dispatch.sock");
+    if address
+        .symlink_metadata()
+        .is_ok_and(|s| s.file_type().is_socket())
+    {
+        ensure!(
+            UnixStream::connect(&address).is_err(),
+            "another dispatcher is active"
+        );
+        fs::remove_file(&address)?;
+    }
+    let listener = UnixListener::bind(&address)?;
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut deadline = Instant::now();
+    loop {
+        let mut fds = vec![pollfd(listener.as_raw_fd(), libc::POLLIN)];
+        for job in &jobs {
+            fds.push(pollfd(job.events.as_raw_fd(), libc::POLLPRI));
+            fds.push(pollfd(
+                job.source.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                libc::POLLPRI,
+            ));
+        }
+        let wait = if jobs.is_empty() {
+            -1
+        } else {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis() as i32
+                + 1
+        };
+        // SAFETY: the descriptor array stays allocated and unchanged for the entire poll.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, wait) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err.into());
+        }
+        for i in (0..jobs.len()).rev() {
+            let job = &mut jobs[i];
+            if fds[2 * i + 1].revents != 0 && !populated(&mut job.events).unwrap_or(false) {
+                finish(jobs.swap_remove(i));
+            } else if fds[2 * i + 2].revents != 0
+                && job
+                    .source
+                    .as_mut()
+                    .is_some_and(|s| !populated(s).unwrap_or(false))
+            {
+                job.source = None;
+                let _ = set(&job.path, "cgroup.kill", 1);
+            }
+        }
+        if (!jobs.is_empty() || fds[0].revents != 0) && Instant::now() >= deadline {
+            match update(&pool) {
+                Ok(next) => deadline = next,
+                Err(e) => {
+                    eprintln!("Budget update failed: {e:#}");
+                    deadline = Instant::now() + Duration::from_secs(1);
+                }
+            }
+        }
+        if fds[0].revents != 0 {
+            let (mut stream, _) = listener.accept()?;
+            if budget::number(&pool, "memory.max")?.is_some() {
+                match register(&stream, &pool, parent) {
+                    Ok(job) => {
+                        jobs.push(job);
+                        let _ = stream.write_all(b"ok\n");
+                    }
+                    Err(e) => {
+                        eprintln!("Using scope fallback: {e:#}");
+                        let _ = stream.write_all(b"fallback\n");
+                    }
+                }
+            }
+        }
+    }
+}

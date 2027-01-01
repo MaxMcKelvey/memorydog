@@ -1,10 +1,11 @@
 # This function runs in the command shell. Never evaluate the command here.
 () {
-  local line=${ZSH_EXECUTION_STRING:-} list=$HOME/.config/t3-memory-guard/fast-commands
   # Codex restores its snapshot, then execs zsh again with the real command.
-  if [[ -n ${CODEX_TOOL_CALL_ID:-} && $line == __CODEX_SNAPSHOT_OVERRIDE_SET_0=*$'\n'"exec '/usr/bin/zsh' -c '"*"'" ]]; then
+  if [[ -n ${CODEX_TOOL_CALL_ID:-} && ${ZSH_EXECUTION_STRING:-} == __CODEX_SNAPSHOT_OVERRIDE_SET_0=*$'\n'"exec '/usr/bin/zsh' -c '"*"'" ]]; then
     return 0
   fi
+  [[ -r /proc/self/cgroup && $(</proc/self/cgroup) == */app-t3code-agents.slice/*t3code-@PROVIDER@-*.scope ]] || return 0
+  local line=${ZSH_EXECUTION_STRING:-} list=$HOME/.config/t3-memory-guard/fast-commands
   local -a words
   local program allowed
   if [[ -n $line && -r $list && $line != *[^a-zA-Z0-9_./,:@%+=\ \'\"\-]* ]]; then

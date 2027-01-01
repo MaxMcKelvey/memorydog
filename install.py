@@ -89,8 +89,7 @@ def edit_zsh(provider, install):
             text += "\n"
         entry = shlex.join([str(SCRIPT), "enter", provider])
         body = (ROOT / "fast.zsh").read_text().replace("@ENTER@", entry).replace("@PROVIDER@", provider)
-        text += start + f"""if [[ ! -o interactive && -n "${{T3CODE_THREAD_ID:-}}" && -r /proc/self/cgroup &&
-      "$(</proc/self/cgroup)" == */app-t3code-agents.slice/*t3code-{provider}-*.scope ]]; then
+        text += start + f"""if [[ ! -o interactive && -n "${{T3CODE_THREAD_ID:-}}" ]]; then
 {body}fi
 """ + end
     if not text and not path.is_symlink():

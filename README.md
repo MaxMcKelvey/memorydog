@@ -5,8 +5,8 @@ Memorydog protects local T3 Code agents from runaway Linux shell commands.
 The Rust service sleeps until a protected command arrives. The Codex zsh
 integration sends a local socket request and waits for the kernel to place the
 shell in a memory group. The workload then runs independently of the monitor.
-Linux can schedule them on separate cores. The service stays outside the
-command pool. It holds no CPU affinity reservation.
+Linux can schedule them on separate cores. The service and fallback scopes share the same Linux memory ceiling.
+The monitor runs in a separate subgroup from command trees.
 
 Auto mode shares one pool among commands in the same T3 slice. A kernel
 out-of-memory kill stops the selected command and its descendants. The agent
@@ -112,7 +112,8 @@ Run these commands from the agent shell.
 group=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)
 echo "$group"
 cat "$group/memory.max" "$group/memory.swap.max" "$group/memory.oom.group"
-cat "$group/../memory.max"
+while [[ $group != *-t3guard.slice && $group != / ]]; do group=$(dirname "$group"); done
+if [[ $group != / ]]; then cat "$group/memory.max"; fi
 ```
 
 In auto mode the command scope shows `max`, `0`, and `1` by default. The

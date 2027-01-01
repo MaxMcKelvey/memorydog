@@ -136,7 +136,8 @@ Description=Prepare T3 command memory groups
 
 [Service]
 ExecStart="{executable}" dispatch
-Slice={parent}
+Slice={parent.removesuffix(".slice")}-t3guard.slice
+OOMPolicy=continue
 Delegate=memory
 DelegateSubgroup=supervisor
 UMask=0077

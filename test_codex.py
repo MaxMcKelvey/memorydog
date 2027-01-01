@@ -6,6 +6,7 @@ import time
 import os
 from pathlib import Path
 import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +33,32 @@ def adapter(command):
     return output["updatedInput"]["command"]
 
 
+def test_mixed_pool(shell, parent):
+    # Give one command the same config without access to the dispatch socket.
+    home = Path.home()
+    alternate = home / "no-socket"
+    cfg = Path(".config/t3-memory-guard")
+    shutil.copytree(home / cfg, alternate / cfg, ignore=shutil.ignore_patterns("*.sock"))
+
+    def launch(directory):
+        return subprocess.Popen(shell + ["command cat /proc/self/cgroup; read -r done"],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                                env=dict(os.environ, HOME=str(directory)))
+
+    with launch(home) as warm, launch(alternate) as fallback:
+        paths = [Path("/sys/fs/cgroup" + p.stdout.readline().strip().split("::", 1)[1])
+                 for p in (warm, fallback)]
+        assert paths[0].parent.name == "jobs" and paths[1].parent.name.endswith("-t3guard.slice")
+        pool = paths[1].parent
+        assert pool in paths[0].parents, f"independent memory ceilings: {paths}"
+        assert pool.parent.name == parent
+        assert 100 < int((pool / "memory.max").read_text()) / 1024**2 < 256
+        for child in (warm, fallback):
+            child.communicate("done\n", timeout=5)
+            assert child.returncode == 0
+    print("PASS simultaneous socket and fallback jobs share one kernel ceiling", flush=True)
+
+
 def test_live_budget(shell, parent):
     def cap():
         # The controller sleeps at most 2.5 seconds when pressure is low.
@@ -45,9 +72,8 @@ def test_live_budget(shell, parent):
     with launch() as first, launch() as second:
         a, b = [Path("/sys/fs/cgroup" + proc.stdout.readline().strip().split("::", 1)[1])
                 for proc in (first, second)]
-        pool = a.parent
-        expected = "jobs" if os.getenv("TEST_WARM") else parent[:-6] + "-t3guard.slice"
-        assert a != b and b.parent == pool and pool.name == expected, pool
+        pool = next(d for d in a.parents if d.name.endswith("-t3guard.slice"))
+        assert a != b and pool in b.parents and pool.name == parent[:-6] + "-t3guard.slice", pool
         initial = cap()
         load = bytearray(48 * 1024**2)
         pressure = cap()
@@ -90,6 +116,8 @@ def test_child():
     if auto:
         parent = os.environ["TEST_PARENT"]
         execute("systemctl", "--user", "set-property", "--runtime", parent, "MemoryMax=256M")
+        if os.getenv("TEST_WARM"):
+            test_mixed_pool(shell, parent)
         test_live_budget(shell, parent)
     direct = execute(*shell, 'cat /proc/self/cgroup', env={k: v for k, v in os.environ.items()
                                                         if k != "T3CODE_THREAD_ID"})
@@ -126,7 +154,8 @@ wait"""
         assert unit.startswith("t3guard-codex-" + os.environ["T3CODE_THREAD_ID"])
         if auto:
             assert (directory / "memory.max").read_text().strip() == "max"
-            assert 64 < int((directory.parent / "memory.max").read_text()) / 1024**2 < 160
+            pool = next(d for d in directory.parents if d.name.endswith("-t3guard.slice"))
+            assert 64 < int((pool / "memory.max").read_text()) / 1024**2 < 160
         else:
             assert (directory / "memory.max").read_text().strip() == str(64 * 1024**2)
         assert (directory / "memory.swap.max").read_text().strip() == "0"
@@ -215,8 +244,9 @@ with (Path.home() / 'receipt').open('w') as f:
         service = "guard-check-" + uuid.uuid4().hex[:10] + ".service"
         if warm:
             env["TEST_WARM"] = "1"
-            execute("systemd-run", "--user", "--quiet", "--unit=" + service, "--slice=" + parent,
-                    "-p", "Delegate=memory", "-p", "DelegateSubgroup=supervisor",
+            execute("systemd-run", "--user", "--quiet", "--unit=" + service,
+                    "--slice=" + parent[:-6] + "-t3guard.slice",
+                    "-p", "OOMPolicy=continue", "-p", "Delegate=memory", "-p", "DelegateSubgroup=supervisor",
                     "--setenv=HOME=" + tmp, GUARD, "dispatch")
             time.sleep(0.25)
             assert (cfg / "dispatch.sock").is_socket()

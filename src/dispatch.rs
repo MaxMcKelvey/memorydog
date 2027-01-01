@@ -1,6 +1,7 @@
 //! Keep the systemd service warm. Only cgroup setup and the kernel move precede the command.
 use crate::{
-    AGENTS, MIB, PROVIDERS, base, budget, config, group, notify, program, valid_thread, valid_tool,
+    AGENTS, MIB, POOL, PROVIDERS, base, budget, config, group, notify, program, scope,
+    valid_thread, valid_tool,
 };
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -98,10 +99,7 @@ fn update(pool: &Path) -> Result<Option<Instant>> {
         // New commands use fixed scopes. Retain the last cap for existing jobs.
         return Ok(None);
     };
-    let now = budget::number(pool, "memory.max")?;
-    if now.is_none_or(|n| n.abs_diff(target) >= (32 * MIB).min(target / 50)) {
-        set(pool, "memory.max", target)?;
-    }
+    scope::resize(pool, target)?;
     Ok(Some(Instant::now() + pressure.delay()))
 }
 pub fn request(provider: &str, id: &str, command: &str) -> Result<bool> {
@@ -229,11 +227,17 @@ pub fn serve() -> Result<()> {
         "requires delegated T3 service"
     );
     let root = own.parent().unwrap();
-    let parent = root.parent().unwrap();
+    let pool = root.parent().unwrap();
+    ensure!(
+        pool.file_name()
+            .is_some_and(|n| n.to_string_lossy().ends_with(POOL)),
+        "dispatcher must run in the shared guard slice"
+    );
+    let parent = pool.parent().unwrap();
     set(root, "cgroup.subtree_control", "+memory")?;
-    let pool = root.join("jobs");
-    fs::create_dir_all(&pool)?;
-    set(&pool, "cgroup.subtree_control", "+memory")?;
+    let jobs_dir = root.join("jobs");
+    fs::create_dir_all(&jobs_dir)?;
+    set(&jobs_dir, "cgroup.subtree_control", "+memory")?;
     let address = base()?.join("dispatch.sock");
     if address
         .symlink_metadata()
@@ -291,7 +295,7 @@ pub fn serve() -> Result<()> {
         }
         let incoming = fds[0].revents != 0;
         if (incoming && (jobs.is_empty() || !admitting)) || tick {
-            let next = update(&pool).unwrap_or_else(|err| {
+            let next = update(pool).unwrap_or_else(|err| {
                 eprintln!("Budget update failed: {err:#}");
                 None
             });
@@ -300,8 +304,8 @@ pub fn serve() -> Result<()> {
         }
         if fds[0].revents != 0 {
             let (mut stream, _) = listener.accept()?;
-            if admitting && budget::has_limit(&pool).unwrap_or(false) {
-                match register(&stream, &pool, parent) {
+            if admitting && budget::has_limit(pool).unwrap_or(false) {
+                match register(&stream, &jobs_dir, parent) {
                     Ok(job) => {
                         jobs.push(job);
                         let _ = stream.write_all(b"ok\n");

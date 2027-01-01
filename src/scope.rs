@@ -29,13 +29,14 @@ fn name(p: &Path) -> Result<&str> {
         .and_then(|n| n.to_str())
         .context("invalid cgroup name")
 }
-fn resize(mgr: &Proxy<'_, &Connection>, pool: &Path, target: u64) -> Result<()> {
+pub fn resize(pool: &Path, target: u64) -> Result<()> {
     if let Some(now) = budget::number(pool, "memory.max")?
         && now.abs_diff(target) < (32 * MIB).min(target / 50)
     {
         return Ok(());
     }
-    let (): () = mgr.method_call(
+    let bus = Connection::new_session()?;
+    let (): () = manager(&bus).method_call(
         MANAGER,
         "SetUnitProperties",
         (name(pool)?, true, vec![prop("MemoryMax", target)]),
@@ -63,11 +64,9 @@ pub fn balance(unit: &str) -> Result<()> {
             Err(_) if !dir.exists() => return Ok(()),
             result => result?,
         };
-        let target = match limit {
-            Some(n) => n,
-            None => config()?.max_mib * MIB,
-        };
-        resize(&mgr, &dir, target)?;
+        if let Some(target) = limit {
+            resize(&dir, target)?;
+        }
         thread::sleep(pressure.delay());
     }
 }
@@ -157,11 +156,10 @@ pub fn attach(provider: &str, pid: u32, command: &str) -> Result<()> {
         "swap limit mismatch"
     );
     if auto {
-        resize(
-            &mgr,
-            &pool,
-            budget::sample(&pool)?.0.unwrap_or(cfg.max_mib * MIB),
-        )?;
+        let limit = budget::sample(&pool)?
+            .0
+            .context("T3 limit disappeared during launch")?;
+        resize(&pool, limit)?;
     } else {
         ensure!(
             budget::number(&target, "memory.max")? == Some(cfg.max_mib * MIB),

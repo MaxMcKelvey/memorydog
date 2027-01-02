@@ -2,6 +2,7 @@ mod budget;
 mod dispatch;
 mod hooks;
 mod scope;
+mod stall;
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::Value;

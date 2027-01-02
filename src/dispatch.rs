@@ -30,6 +30,8 @@ struct Job {
     thread: String,
     label: String,
     executable: String,
+    stall: crate::stall::Stall,
+    stopped: bool,
 }
 
 struct Watch {
@@ -186,6 +188,8 @@ fn register(stream: &UnixStream, pool: &Path, parent: &Path) -> Result<Job> {
         let _ = fs::remove_dir(&path);
     })?;
     Ok(Job {
+        stall: Default::default(),
+        stopped: false,
         path,
         events,
         source: Some(source_events),
@@ -210,10 +214,17 @@ fn finish(job: &Job) -> Result<()> {
         Err(_) if !job.path.try_exists()? => return Ok(()),
         result => result?,
     };
-    if oom_killed(&events)? {
+    let cause = if job.stopped {
+        Some(("MemoryDog", "sustained memory stalls"))
+    } else if oom_killed(&events)? {
+        Some(("Linux", "an out-of-memory event"))
+    } else {
+        None
+    };
+    if let Some((actor, event)) = cause {
         let peak = crate::peak_detail(budget::number(&job.path, "memory.peak").ok().flatten());
         let msg = format!(
-            "[Memory guard] Linux stopped the {} {} command tree ({}) after an out-of-memory event. This command shared T3's dynamic memory budget.{peak} Reduce concurrency or split the workload before retrying.",
+            "[Memory guard] {actor} stopped the {} {} command tree ({}) after {event}. This command shared T3's dynamic memory budget.{peak} Reduce concurrency or split the workload before retrying.",
             job.provider, job.executable, job.label
         );
         let thread = job.thread.clone();
@@ -253,6 +264,8 @@ fn recover(path: &Path, parent: &Path) -> Result<Job> {
         None
     };
     Ok(Job {
+        stall: Default::default(),
+        stopped: false,
         path: path.into(),
         events,
         source,
@@ -283,6 +296,39 @@ fn recover_source(path: &Path, parent: &Path) -> Result<Option<Watch>> {
         }
         Err(err) => Err(err),
     }
+}
+
+fn check_stalls(pool: &Path, jobs: &mut [Job], now: Instant) -> Result<()> {
+    let cap = budget::number(pool, "memory.max")?.context("no pool limit")?;
+    let used = budget::number(pool, "memory.current")?.context("no pool usage")?;
+    let mut largest = None;
+    for (index, job) in jobs.iter_mut().enumerate() {
+        if used < cap - cap / 10 || job.stopped || job.source.is_none() {
+            job.stall = Default::default();
+            continue;
+        }
+        match job.stall.candidate(&job.path, now, cap) {
+            Ok(Some(bytes)) if largest.is_none_or(|(size, _)| bytes > size) => {
+                largest = Some((bytes, index));
+            }
+            // Missing PSI or a disappearing cgroup must never trigger a kill.
+            Err(_) => job.stall = Default::default(),
+            _ => {}
+        }
+    }
+    if let Some((bytes, index)) = largest {
+        let job = &mut jobs[index];
+        set(&job.path, "cgroup.kill", 1)?;
+        job.stopped = true;
+        eprintln!(
+            "Stopped {} after sustained stalls: job={bytes} pool={used} cap={cap}",
+            job.path.display()
+        );
+        for job in jobs {
+            job.stall = Default::default();
+        }
+    }
+    Ok(())
 }
 
 pub fn serve(unit: &str) -> Result<()> {
@@ -386,6 +432,13 @@ pub fn serve(unit: &str) -> Result<()> {
                 None
             });
             admitting = next.is_some();
+            if tick
+                && admitting
+                && !jobs.is_empty()
+                && let Err(err) = check_stalls(pool, &mut jobs, Instant::now())
+            {
+                eprintln!("Cannot check memory stalls: {err:#}");
+            }
             deadline = next.unwrap_or_else(|| Instant::now() + Duration::from_secs(1));
         }
         if fds[0].revents != 0 {
@@ -419,6 +472,58 @@ pub fn serve(unit: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_stalls_stop_only_the_largest_reclaiming_job() {
+        let pool = std::env::temp_dir().join(format!("guard-stall-{}", std::process::id()));
+        fs::create_dir(&pool).unwrap();
+        set(&pool, "memory.max", 100 * MIB).unwrap();
+        let mut jobs = Vec::new();
+        for (index, size) in [30, 35, 35].into_iter().enumerate() {
+            let path = pool.join(format!("job-{index}"));
+            fs::create_dir(&path).unwrap();
+            set(&path, "memory.current", size * MIB).unwrap();
+            set(&path, "cgroup.events", "populated 1").unwrap();
+            jobs.push(Job {
+                events: Watch::open(&path).unwrap(),
+                source: Some(Watch::open(&path).unwrap()),
+                path,
+                stall: Default::default(),
+                stopped: false,
+                provider: String::new(),
+                thread: String::new(),
+                label: String::new(),
+                executable: String::new(),
+            });
+        }
+        let start = Instant::now();
+        for step in 0..=6 {
+            // A drop in pool usage breaks the streak. Job 2 never reclaims.
+            set(
+                &pool,
+                "memory.current",
+                if step == 2 { 80 * MIB } else { 100 * MIB },
+            )
+            .unwrap();
+            for (i, job) in jobs.iter().enumerate() {
+                let pages = if i == 2 { 0 } else { step };
+                set(&job.path, "memory.stat", format!("pgscan_direct {pages}")).unwrap();
+                set(
+                    &job.path,
+                    "memory.pressure",
+                    format!("some total=0\nfull avg10=55.00 total={}", step * 6_000_000),
+                )
+                .unwrap();
+            }
+            check_stalls(&pool, &mut jobs, start + Duration::from_secs(step * 10)).unwrap();
+            for (i, job) in jobs.iter().enumerate() {
+                let stopped = step >= 5 && i == 1;
+                assert_eq!(job.stopped, stopped, "step {step}, job {i}");
+                assert_eq!(job.path.join("cgroup.kill").exists(), stopped);
+            }
+        }
+        fs::remove_dir_all(pool).unwrap();
+    }
 
     #[test]
     fn read_failure_keeps_watch_until_confirmed_empty() {

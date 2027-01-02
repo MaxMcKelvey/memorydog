@@ -9,6 +9,7 @@ import resource
 import socket
 import select
 import shutil
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -98,7 +99,11 @@ def test_live_budget(shell, parent):
         del load
         gc.collect()
         free = cap()
-        execute("systemctl", "--user", "set-property", "--runtime", parent, "MemoryMax=160M")
+        execute("systemctl", "--user", "set-property", "--runtime", parent, "MemoryHigh=160M")
+        throttled = cap()
+        assert 70 < throttled <= 152 and throttled < free - 35, (free, throttled)
+        print(f"PASS 160 MiB throttle bounds pool at {throttled} MiB before 256 MiB hard limit", flush=True)
+        execute("systemctl", "--user", "set-property", "--runtime", parent, "MemoryMax=160M", "MemoryHigh=infinity")
         smaller = cap()
         assert 170 < initial < 256 and pressure < initial - 35, (initial, pressure)
         assert free > pressure + 35 and 70 < smaller < 160, (free, smaller)
@@ -106,6 +111,44 @@ def test_live_budget(shell, parent):
         for child in (first, second):
             child.communicate("done\n", timeout=5)
             assert child.returncode == 0
+
+
+def stall_workload():
+    # Apply reclaim pressure only inside our disposable job, below the pool OOM cap.
+    job = Path("/sys/fs/cgroup" + Path("/proc/self/cgroup").read_text().strip().split("::")[1])
+    pool = job.parents[2]
+    assert job.parent.name == "jobs" and pool.parent.name == os.environ["TEST_PARENT"]
+    assert pool.parent.name.startswith("app-t3code-agents-test")
+    cap = int((pool / "memory.max").read_text())
+    assert 100 * 1024**2 < cap < 256 * 1024**2
+    load = bytearray(int(cap * 0.95) - int((pool / "memory.current").read_text()))
+    with tempfile.TemporaryFile() as file:
+        file.write(bytes(1024**2))
+        file.flush()
+        os.fsync(file.fileno())
+        (job / "memory.high").write_text(str(cap // 2))
+        end = time.monotonic() + 35
+        while time.monotonic() < end:
+            os.pread(file.fileno(), 1024**2, 0)
+            os.posix_fadvise(file.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+    del load
+
+
+def test_stall(shell):
+    pipe = Path.home() / "receipt"
+    os.mkfifo(pipe)
+    try:
+        with open(pipe, "r+b", buffering=0) as receipt:
+            command = shlex.join(["exec", sys.executable, "-B", __file__, "stall"])
+            result = subprocess.run(shell + [command], timeout=45)
+            assert result.returncode == -9, result
+            assert select.select([receipt], [], [], 10)[0], "missing stall notification"
+            notice = json.loads(receipt.readline())
+            assert "sustained memory stalls" in notice["message"], notice
+            assert os.environ["T3CODE_THREAD_ID"] in notice["args"]
+            print("PASS sustained memory stall stopped and reported before OOM", flush=True)
+    finally:
+        pipe.unlink()
 
 
 def test_child():
@@ -137,6 +180,7 @@ def test_child():
         if os.getenv("TEST_WARM"):
             test_descriptor_exhaustion()
             test_mixed_pool(shell, parent)
+            test_stall(shell)
         test_live_budget(shell, parent)
     direct = execute(*shell, 'cat /proc/self/cgroup', env={k: v for k, v in os.environ.items()
                                                         if k != "T3CODE_THREAD_ID"})
@@ -299,7 +343,7 @@ with (Path.home() / 'receipt').open('w') as f:
                 assert (cfg / "dispatch.sock").is_socket()
             subprocess.run(["systemd-run", "--user", "--quiet", "--scope", "--unit", source,
                             "--slice=" + parent, sys.executable, __file__, "child"],
-                           env=env, check=True, timeout=55)
+                           env=env, check=True, timeout=110 if warm else 55)
         finally:
             if warm:
                 execute("systemctl", "--user", "stop", service, jobs_unit)
@@ -315,6 +359,8 @@ with (Path.home() / 'receipt').open('w') as f:
 if __name__ == "__main__":
     if sys.argv[1:] == ["child"]:
         test_child()
+    elif sys.argv[1:] == ["stall"]:
+        stall_workload()
     else:
         for mode in ("fixed", "auto"):
             test(mode)

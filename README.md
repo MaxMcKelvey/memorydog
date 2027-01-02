@@ -77,13 +77,15 @@ Older configurations without `mode` keep fixed limits.
 | Key | Default | Meaning |
 | --- | ---: | --- |
 | `mode` | `auto` | Share available memory among guarded commands in the same T3 slice |
-| `max_mib` | 6144 | Fixed cap when using fixed mode or when T3 has no finite RAM limit at launch |
+| `max_mib` | 6144 | Fixed cap when using fixed mode or when both T3 RAM thresholds are unlimited |
 | `high_mib` | 6144 | Fixed mode reclaim threshold. Keep this positive and at most `max_mib`. |
 | `swap_mib` | 0 | Additional swap allowance per command in either mode |
 | `t3_home` | T3 data directory | The reporter uses the active runtime listed in `runtime/service-state.json`. |
 
-Auto mode reads the hard limit on the T3 agents slice and any tighter limit
-on the path down to the pool. It subtracts estimated active memory outside
+Auto mode uses the lower finite value of `memory.high` (throttling) and
+`memory.max` (hard limit) at each level from the T3 agents slice down to
+the parent of the pool. This leaves room for the agent before reclaim
+starts slowing down the entire slice. It subtracts estimated active memory outside
 the pool and reserves 5% of each limit, up to 512 MiB. It discounts clean
 inactive file pages and reclaimable kernel caches. It also checks host
 `MemAvailable` and leaves 5% of physical RAM for the host. Swap adds no RAM
@@ -110,6 +112,21 @@ One command can use all free space in the pool. When the pool runs out of
 memory, Linux selects a victim. Its command group stops, which can include
 a running job when outside demand shrinks the budget.
 
+### Sustained memory stalls
+
+The dispatcher also checks for commands stuck reclaiming memory even when
+Linux never triggers an OOM. While the pool stays at least 90% full, it
+checks jobs using at least a quarter of the pool limit. A job qualifies if
+all its active tasks spend at least half the time stalled on memory
+(Linux PSI `full`) and direct reclaim scans pages in each of two consecutive
+10-second windows. The dispatcher stops the largest qualifying command tree,
+resets the timers and reports the stall to the originating thread.
+
+The journal records usage, the cap, stall duration and pages scanned for
+each severe window. Missing pressure data disables stall detection for
+that job. Fixed and fallback scopes retain kernel enforcement only.
+Auto fallback scopes share the same throttle-aware pool limit.
+
 ## Check protection
 
 Run these commands from the agent shell.
@@ -127,7 +144,7 @@ last line shows the shared byte limit in the guard slice.
 In fixed mode the command scope shows `6442450944`, `0`, and `1` by default.
 
 Run `/usr/bin/python3 -B test_codex.py` after installation to test both modes.
-The tests adjust a temporary child slice, trigger real out-of-memory kills,
+The tests adjust a temporary child slice, trigger real memory stalls and out-of-memory kills,
 and send the notifications to a recording CLI.
 
 The guard requires a local T3 agent scope and a UUID in `T3CODE_THREAD_ID`.

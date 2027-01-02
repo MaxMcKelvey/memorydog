@@ -2,7 +2,7 @@ use crate::{AGENTS, MIB};
 use anyhow::{Context, Result};
 use std::{fs, path::Path, time::Duration};
 
-fn field(text: &str, name: &str) -> Result<u64> {
+pub(crate) fn field(text: &str, name: &str) -> Result<u64> {
     text.lines()
         .find_map(|line| {
             let (key, value) = line.split_once(' ')?;
@@ -51,9 +51,15 @@ impl Pressure {
     }
 }
 
+fn ceiling(dir: &Path) -> Result<Option<u64>> {
+    let max = number(dir, "memory.max")?;
+    let high = number(dir, "memory.high")?;
+    Ok(max.into_iter().chain(high).min())
+}
+
 pub fn has_limit(pool: &Path) -> Result<bool> {
     for dir in pool.ancestors().skip(1) {
-        if number(dir, "memory.max")?.is_some() {
+        if ceiling(dir)?.is_some() {
             return Ok(true);
         }
         if dir.ends_with(AGENTS) {
@@ -68,17 +74,8 @@ pub fn sample(pool: &Path) -> Result<(Option<u64>, Pressure)> {
     let mut pressure = Pressure::default();
     let mut bound = u64::MAX;
     for dir in pool.ancestors().skip(1) {
-        let max = number(dir, "memory.max")?;
-        let high = number(dir, "memory.high")?;
-        let used = if max.is_some() || high.is_some() {
-            working_set(dir)?
-        } else {
-            0
-        };
-        if let Some(high) = high {
-            pressure.record(used, high);
-        }
-        if let Some(limit) = max {
+        if let Some(limit) = ceiling(dir)? {
+            let used = working_set(dir)?;
             pressure.record(used, limit);
             let reserve = (limit / 20).min(512 * MIB);
             bound = bound.min(
@@ -112,6 +109,38 @@ pub fn sample(pool: &Path) -> Result<(Option<u64>, Pressure)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_budget_stays_below_throttle_and_hard_limits() {
+        let base = std::env::temp_dir().join(format!("guard-budget-{}", std::process::id()));
+        let parent = base.join(AGENTS);
+        let pool = parent.join("pool");
+        fs::create_dir_all(&pool).unwrap();
+        for (dir, mib) in [(&pool, 128), (&parent, 144)] {
+            fs::write(dir.join("memory.current"), (mib * MIB).to_string()).unwrap();
+            fs::write(
+                dir.join("memory.stat"),
+                "inactive_file 0\nfile_dirty 0\nfile_writeback 0\nslab_reclaimable 0\n",
+            )
+            .unwrap();
+        }
+        fs::write(parent.join("memory.swap.max"), "max").unwrap();
+        for (high, max) in [("160", "256"), ("160", "max"), ("256", "160")] {
+            for (name, value) in [("memory.high", high), ("memory.max", max)] {
+                let bytes = value
+                    .parse::<u64>()
+                    .map_or("max".into(), |n| (n * MIB).to_string());
+                fs::write(parent.join(name), bytes).unwrap();
+            }
+            assert!(has_limit(&pool).unwrap());
+            let target = sample(&pool).unwrap().0.unwrap() / MIB;
+            assert!(
+                target <= 136,
+                "allowed {target} MiB with 16 MiB outside and 160 MiB ceiling"
+            );
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn pressure_uses_tightest_resource() {
         let mut p = Pressure::default();
